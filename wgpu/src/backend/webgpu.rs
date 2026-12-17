@@ -1179,6 +1179,8 @@ pub struct WebBindGroupLayout {
 #[derive(Debug, Clone)]
 pub struct WebBindGroup {
     pub(crate) inner: webgpu_sys::GpuBindGroup,
+    /// The buffers and textures this bind group refers to.
+    uses: Use,
     /// Unique identifier for this BindGroup.
     ident: crate::cmp::Identifier,
 }
@@ -1186,6 +1188,8 @@ pub struct WebBindGroup {
 #[derive(Debug, Clone)]
 pub struct WebTextureView {
     pub(crate) inner: webgpu_sys::GpuTextureView,
+    /// The view's texture, if wgpu created it.
+    texture: Option<Use>,
     /// Unique identifier for this TextureView.
     ident: crate::cmp::Identifier,
 }
@@ -1218,6 +1222,8 @@ pub struct WebBuffer {
     /// The mapped array buffer and mapped range. Shared across clones, because an unmap through
     /// any one clone detaches the `ArrayBuffer` for all of them.
     mapping: Rc<RefCell<WebBufferMapState>>,
+    /// Destroys the buffer once no handle or recorded command can use it.
+    owner: Rc<OwnedBuffer>,
     /// Unique identifier for this Buffer.
     ident: crate::cmp::Identifier,
 }
@@ -1226,6 +1232,7 @@ impl WebBuffer {
     /// Creates a new web buffer for the given Javascript object and description.
     fn new(inner: webgpu_sys::GpuBuffer, desc: &crate::BufferDescriptor<'_>) -> Self {
         Self {
+            owner: Rc::new(OwnedBuffer(inner.clone())),
             inner,
             mapping: Rc::new(RefCell::new(WebBufferMapState {
                 mapped_buffer: None,
@@ -1260,9 +1267,72 @@ impl WebBuffer {
     }
 }
 
+/// Destroys a `GPUBuffer` that wgpu created once its last [`Use`] drops.
+///
+/// Browsers free GPU memory at `destroy()` or when the garbage collector collects the JS
+/// object, which can be many frames later.
+#[derive(Debug)]
+struct OwnedBuffer(webgpu_sys::GpuBuffer);
+
+impl Drop for OwnedBuffer {
+    fn drop(&mut self) {
+        self.0.destroy();
+    }
+}
+
+/// Destroys a `GPUTexture` that wgpu created once its last [`Use`] drops.
+#[derive(Debug)]
+struct OwnedTexture(webgpu_sys::GpuTexture);
+
+impl Drop for OwnedTexture {
+    fn drop(&mut self) {
+        self.0.destroy();
+    }
+}
+
+/// Keeps buffers and textures from being destroyed while handles, views, bind groups, render
+/// bundles, encoders or command buffers that refer to them still exist.
+///
+/// WebGPU rejects submits that use destroyed resources. Command buffers drop their uses after
+/// `submit`, and browsers keep the memory of resources destroyed then until the submitted
+/// work is done.
+#[derive(Debug, Clone)]
+#[expect(dead_code, reason = "uses keep resources alive and are never read")]
+enum Use {
+    Buffer(Rc<OwnedBuffer>),
+    Texture(Rc<OwnedTexture>),
+    All(Rc<[Use]>),
+}
+
+/// Uses recorded by command encoders, render bundle encoders and their passes.
+type Uses = Rc<RefCell<Vec<Use>>>;
+
+impl WebBuffer {
+    fn to_use(&self) -> Use {
+        Use::Buffer(self.owner.clone())
+    }
+}
+
+impl WebTexture {
+    fn to_use(&self) -> Option<Use> {
+        self.owner.clone().map(Use::Texture)
+    }
+}
+
+fn record(uses: &Uses, to_use: impl Into<Option<Use>>) {
+    if let Some(to_use) = to_use.into() {
+        uses.borrow_mut().push(to_use);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct WebTexture {
     pub(crate) inner: webgpu_sys::GpuTexture,
+    /// Destroys the texture once no handle, view or recorded command can use it.
+    ///
+    /// `None` for canvas textures. Canvases present their texture after the current task
+    /// ends, so dropping it must not destroy it.
+    owner: Option<Rc<OwnedTexture>>,
     /// Unique identifier for this Texture.
     ident: crate::cmp::Identifier,
 }
@@ -1322,6 +1392,7 @@ pub struct WebPipelineCache {
 #[derive(Debug, Clone)]
 pub struct WebCommandEncoder {
     pub(crate) inner: webgpu_sys::GpuCommandEncoder,
+    uses: Uses,
     /// Unique identifier for this CommandEncoder.
     ident: crate::cmp::Identifier,
 }
@@ -1329,6 +1400,8 @@ pub struct WebCommandEncoder {
 #[derive(Debug)]
 pub struct WebComputePassEncoder {
     pub(crate) inner: webgpu_sys::GpuComputePassEncoder,
+    /// The uses of the pass's command encoder.
+    uses: Uses,
     /// Unique identifier for this ComputePassEncoder.
     ident: crate::cmp::Identifier,
 }
@@ -1336,6 +1409,8 @@ pub struct WebComputePassEncoder {
 #[derive(Debug)]
 pub struct WebRenderPassEncoder {
     pub(crate) inner: webgpu_sys::GpuRenderPassEncoder,
+    /// The uses of the pass's command encoder.
+    uses: Uses,
     /// Unique identifier for this RenderPassEncoder.
     ident: crate::cmp::Identifier,
 }
@@ -1343,6 +1418,9 @@ pub struct WebRenderPassEncoder {
 #[derive(Debug)]
 pub struct WebCommandBuffer {
     pub(crate) inner: webgpu_sys::GpuCommandBuffer,
+    /// `submit` drops these after it submits the command buffer.
+    #[expect(dead_code, reason = "kept only for their drop")]
+    uses: Vec<Use>,
     /// Unique identifier for this CommandBuffer.
     ident: crate::cmp::Identifier,
 }
@@ -1350,6 +1428,7 @@ pub struct WebCommandBuffer {
 #[derive(Debug, Clone)]
 pub struct WebRenderBundleEncoder {
     pub(crate) inner: webgpu_sys::GpuRenderBundleEncoder,
+    uses: Uses,
     /// Unique identifier for this RenderBundleEncoder.
     ident: crate::cmp::Identifier,
 }
@@ -1357,6 +1436,7 @@ pub struct WebRenderBundleEncoder {
 #[derive(Debug, Clone)]
 pub struct WebRenderBundle {
     pub(crate) inner: webgpu_sys::GpuRenderBundle,
+    uses: Use,
     /// Unique identifier for this RenderBundle.
     ident: crate::cmp::Identifier,
 }
@@ -2020,6 +2100,7 @@ impl dispatch::DeviceInterface for WebDevice {
         &self,
         desc: &crate::BindGroupDescriptor<'_>,
     ) -> dispatch::DispatchBindGroup {
+        let mut uses = Vec::new();
         let mapped_entries = desc
             .entries
             .iter()
@@ -2031,6 +2112,7 @@ impl dispatch::DeviceInterface for WebDevice {
                         size,
                     }) => {
                         let buffer = buffer.inner.as_webgpu();
+                        uses.push(buffer.to_use());
                         let mapped_buffer_binding =
                             webgpu_sys::GpuBufferBinding::new(&buffer.inner);
                         mapped_buffer_binding.set_offset(offset as f64);
@@ -2050,7 +2132,9 @@ impl dispatch::DeviceInterface for WebDevice {
                         panic!("Web backend does not support arrays of samplers")
                     }
                     crate::BindingResource::TextureView(texture_view) => {
-                        let texture_view = &texture_view.inner.as_webgpu().inner;
+                        let texture_view = texture_view.inner.as_webgpu();
+                        uses.extend(texture_view.texture.clone());
+                        let texture_view = &texture_view.inner;
                         JsValue::from(texture_view)
                     }
                     crate::BindingResource::TextureViewArray(..) => {
@@ -2077,6 +2161,7 @@ impl dispatch::DeviceInterface for WebDevice {
 
         WebBindGroup {
             inner: bind_group,
+            uses: Use::All(uses.into()),
             ident: crate::cmp::Identifier::create(),
         }
         .into()
@@ -2297,6 +2382,7 @@ impl dispatch::DeviceInterface for WebDevice {
 
         let texture = self.inner.create_texture(&mapped_desc).unwrap();
         WebTexture {
+            owner: Some(Rc::new(OwnedTexture(texture.clone()))),
             inner: texture,
             ident: crate::cmp::Identifier::create(),
         }
@@ -2385,6 +2471,7 @@ impl dispatch::DeviceInterface for WebDevice {
 
         WebCommandEncoder {
             inner: command_encoder,
+            uses: Uses::default(),
             ident: crate::cmp::Identifier::create(),
         }
         .into()
@@ -2420,6 +2507,7 @@ impl dispatch::DeviceInterface for WebDevice {
 
         WebRenderBundleEncoder {
             inner: render_bundle_encoder,
+            uses: Uses::default(),
             ident: crate::cmp::Identifier::create(),
         }
         .into()
@@ -2650,6 +2738,10 @@ impl dispatch::QueueInterface for WebQueue {
 
         self.inner.submit(&array);
 
+        // Drop the command buffers and their uses. Browsers keep destroyed resources until
+        // the submitted work that uses them is done.
+        drop(temp_command_buffers);
+
         0
     }
 
@@ -2774,7 +2866,7 @@ impl dispatch::BufferInterface for WebBuffer {
 }
 impl Drop for WebBuffer {
     fn drop(&mut self) {
-        // no-op
+        // `owner` destroys the buffer when its last use is dropped.
     }
 }
 
@@ -2808,6 +2900,7 @@ impl dispatch::TextureInterface for WebTexture {
 
         WebTextureView {
             inner: view,
+            texture: self.to_use(),
             ident: crate::cmp::Identifier::create(),
         }
         .into()
@@ -2819,7 +2912,7 @@ impl dispatch::TextureInterface for WebTexture {
 }
 impl Drop for WebTexture {
     fn drop(&mut self) {
-        // no-op
+        // `owner` destroys a texture wgpu created when its last use is dropped.
     }
 }
 
@@ -2914,6 +3007,8 @@ impl dispatch::CommandEncoderInterface for WebCommandEncoder {
     ) {
         let source = source.as_webgpu();
         let destination = destination.as_webgpu();
+        record(&self.uses, source.to_use());
+        record(&self.uses, destination.to_use());
 
         if let Some(size) = copy_size {
             self.inner
@@ -2943,6 +3038,8 @@ impl dispatch::CommandEncoderInterface for WebCommandEncoder {
         destination: crate::TexelCopyTextureInfo<'_>,
         copy_size: crate::Extent3d,
     ) {
+        record(&self.uses, source.buffer.inner.as_webgpu().to_use());
+        record(&self.uses, destination.texture.inner.as_webgpu().to_use());
         self.inner
             .copy_buffer_to_texture_with_gpu_extent_3d_dict(
                 &map_buffer_copy_view(source),
@@ -2958,6 +3055,8 @@ impl dispatch::CommandEncoderInterface for WebCommandEncoder {
         destination: crate::TexelCopyBufferInfo<'_>,
         copy_size: crate::Extent3d,
     ) {
+        record(&self.uses, source.texture.inner.as_webgpu().to_use());
+        record(&self.uses, destination.buffer.inner.as_webgpu().to_use());
         self.inner
             .copy_texture_to_buffer_with_gpu_extent_3d_dict(
                 &map_texture_copy_view(source),
@@ -2973,6 +3072,8 @@ impl dispatch::CommandEncoderInterface for WebCommandEncoder {
         destination: crate::TexelCopyTextureInfo<'_>,
         copy_size: crate::Extent3d,
     ) {
+        record(&self.uses, source.texture.inner.as_webgpu().to_use());
+        record(&self.uses, destination.texture.inner.as_webgpu().to_use());
         self.inner
             .copy_texture_to_texture_with_gpu_extent_3d_dict(
                 &map_texture_copy_view(source),
@@ -3007,6 +3108,7 @@ impl dispatch::CommandEncoderInterface for WebCommandEncoder {
 
         WebComputePassEncoder {
             inner: compute_pass,
+            uses: self.uses.clone(),
             ident: crate::cmp::Identifier::create(),
         }
         .into()
@@ -3030,7 +3132,9 @@ impl dispatch::CommandEncoderInterface for WebCommandEncoder {
                         crate::LoadOp::Load => webgpu_sys::GpuLoadOp::Load,
                     };
 
-                    let view = &ca.view.inner.as_webgpu().inner;
+                    let view = ca.view.inner.as_webgpu();
+                    record(&self.uses, view.texture.clone());
+                    let view = &view.inner;
 
                     let mapped_color_attachment = webgpu_sys::GpuRenderPassColorAttachment::new(
                         load_value,
@@ -3041,7 +3145,9 @@ impl dispatch::CommandEncoderInterface for WebCommandEncoder {
                         mapped_color_attachment.set_clear_value(&cv);
                     }
                     if let Some(rt) = ca.resolve_target {
-                        let resolve_target_view = &rt.inner.as_webgpu().inner;
+                        let resolve_target_view = rt.inner.as_webgpu();
+                        record(&self.uses, resolve_target_view.texture.clone());
+                        let resolve_target_view = &resolve_target_view.inner;
                         mapped_color_attachment.set_resolve_target(resolve_target_view);
                     }
                     mapped_color_attachment.set_store_op(map_store_op(ca.ops.store));
@@ -3059,7 +3165,9 @@ impl dispatch::CommandEncoderInterface for WebCommandEncoder {
         }
 
         if let Some(dsa) = &desc.depth_stencil_attachment {
-            let depth_stencil_attachment = &dsa.view.inner.as_webgpu().inner;
+            let depth_stencil_attachment = dsa.view.inner.as_webgpu();
+            record(&self.uses, depth_stencil_attachment.texture.clone());
+            let depth_stencil_attachment = &depth_stencil_attachment.inner;
             let mapped_depth_stencil_attachment =
                 webgpu_sys::GpuRenderPassDepthStencilAttachment::new(depth_stencil_attachment);
             if let Some(ref ops) = dsa.depth_ops {
@@ -3105,6 +3213,7 @@ impl dispatch::CommandEncoderInterface for WebCommandEncoder {
 
         WebRenderPassEncoder {
             inner: render_pass,
+            uses: self.uses.clone(),
             ident: crate::cmp::Identifier::create(),
         }
         .into()
@@ -3123,6 +3232,7 @@ impl dispatch::CommandEncoderInterface for WebCommandEncoder {
 
         WebCommandBuffer {
             inner: buffer,
+            uses: self.uses.take(),
             ident: crate::cmp::Identifier::create(),
         }
         .into()
@@ -3143,6 +3253,7 @@ impl dispatch::CommandEncoderInterface for WebCommandEncoder {
         size: Option<crate::BufferAddress>,
     ) {
         let buffer = buffer.as_webgpu();
+        record(&self.uses, buffer.to_use());
 
         match size {
             Some(size) => {
@@ -3185,7 +3296,9 @@ impl dispatch::CommandEncoderInterface for WebCommandEncoder {
         destination_offset: crate::BufferAddress,
     ) {
         let query_set = &query_set.as_webgpu().inner;
-        let destination = &destination.as_webgpu().inner;
+        let destination = destination.as_webgpu();
+        record(&self.uses, destination.to_use());
+        let destination = &destination.inner;
 
         self.inner.resolve_query_set_with_u32(
             query_set,
@@ -3256,7 +3369,9 @@ impl dispatch::ComputePassInterface for WebComputePassEncoder {
         let Some(bind_group) = bind_group else {
             return;
         };
-        let bind_group = &bind_group.as_webgpu().inner;
+        let bind_group = bind_group.as_webgpu();
+        record(&self.uses, bind_group.uses.clone());
+        let bind_group = &bind_group.inner;
 
         if offsets.is_empty() {
             self.inner.set_bind_group(index, Some(bind_group));
@@ -3319,6 +3434,7 @@ impl dispatch::ComputePassInterface for WebComputePassEncoder {
         indirect_offset: crate::BufferAddress,
     ) {
         let indirect_buffer = indirect_buffer.as_webgpu();
+        record(&self.uses, indirect_buffer.to_use());
 
         self.inner
             .dispatch_workgroups_indirect_with_f64(&indirect_buffer.inner, indirect_offset as f64);
@@ -3350,7 +3466,9 @@ impl dispatch::RenderPassInterface for WebRenderPassEncoder {
         let Some(bind_group) = bind_group else {
             return;
         };
-        let bind_group = &bind_group.as_webgpu().inner;
+        let bind_group = bind_group.as_webgpu();
+        record(&self.uses, bind_group.uses.clone());
+        let bind_group = &bind_group.inner;
 
         if offsets.is_empty() {
             self.inner.set_bind_group(index, Some(bind_group));
@@ -3375,6 +3493,7 @@ impl dispatch::RenderPassInterface for WebRenderPassEncoder {
         size: Option<crate::BufferSize>,
     ) {
         let buffer = buffer.as_webgpu();
+        record(&self.uses, buffer.to_use());
         let index_format = map_index_format(index_format);
 
         if let Some(size) = size {
@@ -3398,6 +3517,7 @@ impl dispatch::RenderPassInterface for WebRenderPassEncoder {
         size: Option<crate::BufferSize>,
     ) {
         let buffer = buffer.as_webgpu();
+        record(&self.uses, buffer.to_use());
 
         if let Some(size) = size {
             self.inner.set_vertex_buffer_with_f64_and_f64(
@@ -3474,6 +3594,7 @@ impl dispatch::RenderPassInterface for WebRenderPassEncoder {
         indirect_offset: crate::BufferAddress,
     ) {
         let buffer = indirect_buffer.as_webgpu();
+        record(&self.uses, buffer.to_use());
         self.inner
             .draw_indirect_with_f64(&buffer.inner, indirect_offset as f64);
     }
@@ -3484,6 +3605,7 @@ impl dispatch::RenderPassInterface for WebRenderPassEncoder {
         indirect_offset: crate::BufferAddress,
     ) {
         let buffer = indirect_buffer.as_webgpu();
+        record(&self.uses, buffer.to_use());
         self.inner
             .draw_indexed_indirect_with_f64(&buffer.inner, indirect_offset as f64);
     }
@@ -3503,6 +3625,7 @@ impl dispatch::RenderPassInterface for WebRenderPassEncoder {
         count: u32,
     ) {
         let buffer = indirect_buffer.as_webgpu();
+        record(&self.uses, buffer.to_use());
 
         for i in 0..count {
             let offset = indirect_offset + i as crate::BufferAddress * 16;
@@ -3518,6 +3641,7 @@ impl dispatch::RenderPassInterface for WebRenderPassEncoder {
         count: u32,
     ) {
         let buffer = indirect_buffer.as_webgpu();
+        record(&self.uses, buffer.to_use());
 
         for i in 0..count {
             let offset = indirect_offset + i as crate::BufferAddress * 20;
@@ -3619,7 +3743,11 @@ impl dispatch::RenderPassInterface for WebRenderPassEncoder {
         render_bundles: &mut dyn Iterator<Item = &dispatch::DispatchRenderBundle>,
     ) {
         let mapped = render_bundles
-            .map(|bundle| &bundle.as_webgpu().inner)
+            .map(|bundle| {
+                let bundle = bundle.as_webgpu();
+                record(&self.uses, bundle.uses.clone());
+                &bundle.inner
+            })
             .collect::<js_sys::Array>();
         self.inner.execute_bundles(&mapped);
     }
@@ -3656,7 +3784,9 @@ impl dispatch::RenderBundleEncoderInterface for WebRenderBundleEncoder {
         let Some(bind_group) = bind_group else {
             return;
         };
-        let bind_group = &bind_group.as_webgpu().inner;
+        let bind_group = bind_group.as_webgpu();
+        record(&self.uses, bind_group.uses.clone());
+        let bind_group = &bind_group.inner;
 
         if offsets.is_empty() {
             self.inner.set_bind_group(index, Some(bind_group));
@@ -3681,6 +3811,7 @@ impl dispatch::RenderBundleEncoderInterface for WebRenderBundleEncoder {
         size: Option<crate::BufferSize>,
     ) {
         let buffer = buffer.as_webgpu();
+        record(&self.uses, buffer.to_use());
         let index_format = map_index_format(index_format);
 
         if let Some(size) = size {
@@ -3704,6 +3835,7 @@ impl dispatch::RenderBundleEncoderInterface for WebRenderBundleEncoder {
         size: Option<crate::BufferSize>,
     ) {
         let buffer = buffer.as_webgpu();
+        record(&self.uses, buffer.to_use());
 
         if let Some(size) = size {
             self.inner.set_vertex_buffer_with_f64_and_f64(
@@ -3749,6 +3881,7 @@ impl dispatch::RenderBundleEncoderInterface for WebRenderBundleEncoder {
         indirect_offset: crate::BufferAddress,
     ) {
         let buffer = indirect_buffer.as_webgpu();
+        record(&self.uses, buffer.to_use());
         self.inner
             .draw_indirect_with_f64(&buffer.inner, indirect_offset as f64);
     }
@@ -3759,6 +3892,7 @@ impl dispatch::RenderBundleEncoderInterface for WebRenderBundleEncoder {
         indirect_offset: crate::BufferAddress,
     ) {
         let buffer = indirect_buffer.as_webgpu();
+        record(&self.uses, buffer.to_use());
         self.inner
             .draw_indexed_indirect_with_f64(&buffer.inner, indirect_offset as f64);
     }
@@ -3778,6 +3912,7 @@ impl dispatch::RenderBundleEncoderInterface for WebRenderBundleEncoder {
 
         WebRenderBundle {
             inner: bundle,
+            uses: Use::All(self.uses.take().into()),
             ident: crate::cmp::Identifier::create(),
         }
         .into()
@@ -3878,6 +4013,7 @@ impl dispatch::SurfaceInterface for WebSurface {
 
         let web_surface_texture = WebTexture {
             inner: surface_texture,
+            owner: None,
             ident: crate::cmp::Identifier::create(),
         };
 
