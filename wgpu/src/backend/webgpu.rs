@@ -2898,6 +2898,12 @@ impl dispatch::BufferInterface for WebBuffer {
 
         self.set_mapped_range(range);
 
+        // Destroying a buffer rejects its pending map, so keep the buffer until the callback has run.
+        let owner = self.owner.clone();
+        let callback = move |result| {
+            callback(result);
+            drop(owner);
+        };
         register_then_closures(&map_promise, callback, Ok(()), Err(crate::BufferAsyncError));
     }
 
